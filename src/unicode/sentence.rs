@@ -145,13 +145,22 @@ impl<'a> Iterator for SentenceIndices<'a> {
 fn decode_sentence(bs: &[u8]) -> (&str, usize) {
     if bs.is_empty() {
         ("", 0)
-    } else if let Some(hm) = {
+    } else if let Some(size) = {
         let input = Input::new(bs).anchored(Anchored::Yes);
-        SENTENCE_BREAK_FWD.try_search_fwd(&input).unwrap()
+        SENTENCE_BREAK_FWD.try_search_fwd(&input).unwrap().map(|hm| hm.offset())+
     } {
-        // Safe because a match can only occur for valid UTF-8.
-        let sentence = unsafe { bs[..hm.offset()].to_str_unchecked() };
-        (sentence, sentence.len())
+        if size > 0 {
+            // Safe because a match can only occur for valid UTF-8.
+            let sentence = unsafe { bs[..size].to_str_unchecked() };
+            (sentence, sentence.len())
+        } else {
+            const INVALID: &str = "\u{FFFD}";
+            // A zero-length match on non-empty input means the DFA could not
+            // decode the first codepoint. Consume it as a replacement so the
+            // iterator makes progress instead of treating it as EOF.
+            let (_, size) = utf8::decode_lossy(bs);
+            (INVALID, size)
+        }
     } else {
         const INVALID: &str = "\u{FFFD}";
         // No match on non-empty bytes implies we found invalid UTF-8.
@@ -200,6 +209,19 @@ mod tests {
         assert_eq!(vec!["a... a"], sentences(b"a... a"));
 
         assert_eq!(vec!["a...,..., a"], sentences(b"a...,..., a"));
+    }
+
+    #[test]
+    fn invalid_utf8() {
+        assert_eq!(
+            vec!["First one. ", "\u{FFFD}", "Second one. ", "Third one."],
+            sentences(b"First one. \xFFSecond one. Third one."),
+        );
+        assert_eq!(vec!["\u{FFFD}", "abc"], sentences(b"\xFFabc"));
+        assert_eq!(vec!["\u{FFFD}", "abc"], sentences(b"\xE2\x98abc"));
+
+        let got: Vec<_> = b"\xFFabc".sentence_indices().collect();
+        assert_eq!(vec![(0, 1, "\u{FFFD}"), (1, 4, "abc")], got,);
     }
 
     fn sentences(bytes: &[u8]) -> Vec<&str> {
